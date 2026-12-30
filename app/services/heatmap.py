@@ -1,136 +1,118 @@
-import os
+"""Patient-level whole-slide probability heatmap generator."""
+
+import argparse
 import re
+from pathlib import Path
+
+import cv2
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import matplotlib.pyplot as plt
-import cv2
-
 from PIL import Image
-from torchvision import transforms
 from scipy.ndimage import gaussian_filter
+from torchvision import transforms
 
+from app.core.config import DEVICE, HEATMAPS_DIR, IMAGE_SIZE, MODEL_PATH
 from ml.model import get_model
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-
-# ---------------- EXTRACT COORDS ----------------
-def extract_coords(filename):
+def extract_coords(filename: str) -> tuple[int, int]:
+    """Extract patch (x, y) coordinates from filenames formatted like '*_x123_y456_*'."""
     match = re.search(r"x(\d+)_y(\d+)", filename)
+    if not match:
+        raise ValueError(f"Could not parse coordinates from filename: {filename}")
     return int(match.group(1)), int(match.group(2))
 
 
-# ---------------- LOAD MODEL ----------------
-def load_model():
-    model = get_model().to(DEVICE)
-    model.load_state_dict(torch.load("outputs/models/best_model.pth"))
+def load_model(model_path: Path = MODEL_PATH) -> torch.nn.Module:
+    model = get_model(pretrained=False).to(DEVICE)
+    model.load_state_dict(torch.load(model_path, map_location=DEVICE, weights_only=True))
     model.eval()
     return model
 
 
-# ---------------- TRANSFORM ----------------
 transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor()
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.ToTensor(),
 ])
 
 
-# ---------------- GENERATE HEATMAP ----------------
-def generate_heatmap(patient_folder):
-    model = load_model()
+def generate_heatmap(patient_folder: Path, model_path: Path = MODEL_PATH) -> dict[tuple[int, int], float]:
+    """Score all labeled patches for a single patient and map probabilities to (x, y)."""
+    model = load_model(model_path)
+    heatmap: dict[tuple[int, int], float] = {}
 
-    heatmap = {}
-
-    for label in ["0", "1"]:
-        folder = os.path.join(patient_folder, label)
-
-        if not os.path.exists(folder):
+    for label in ("0", "1"):
+        folder = patient_folder / label
+        if not folder.exists():
             continue
 
-        for file in os.listdir(folder):
-            img_path = os.path.join(folder, file)
-
+        for img_path in folder.iterdir():
+            if not img_path.is_file():
+                continue
             try:
-                x, y = extract_coords(file)
-
+                x, y = extract_coords(img_path.name)
                 img = Image.open(img_path).convert("RGB")
-                img = transform(img).unsqueeze(0).to(DEVICE)
-
+                tensor = transform(img).unsqueeze(0).to(DEVICE)
                 with torch.no_grad():
-                    prob = torch.sigmoid(model(img)).item()
-
+                    prob = torch.sigmoid(model(tensor)).item()
                 heatmap[(x, y)] = prob
-
-            except Exception as e:
-                print("Skipped:", file, "| Error:", e)
+            except Exception as exc:
+                print(f"Skipped {img_path.name}: {exc}")
 
     return heatmap
 
 
-# ---------------- BUILD GRID ----------------
-def build_grid(heatmap):
-    xs = [c[0] for c in heatmap]
-    ys = [c[1] for c in heatmap]
+def build_grid(heatmap: dict[tuple[int, int], float]) -> np.ndarray:
+    xs = [coord[0] for coord in heatmap]
+    ys = [coord[1] for coord in heatmap]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
 
-    min_x, min_y = min(xs), min(ys)
-    max_x, max_y = max(xs), max(ys)
-
-    grid = np.zeros((max_y - min_y + 1, max_x - min_x + 1))
-
-    for (x, y), v in heatmap.items():
-        grid[y - min_y, x - min_x] = v
-
+    grid = np.zeros((max_y - min_y + 1, max_x - min_x + 1), dtype=np.float32)
+    for (x, y), prob in heatmap.items():
+        grid[y - min_y, x - min_x] = prob
     return grid
 
 
-# ---------------- VISUALIZE OVERLAY ----------------
-def visualize_overlay(heatmap, patient_folder):
-    if len(heatmap) == 0:
-        print("❌ Empty heatmap")
+def visualize_overlay(
+    heatmap: dict[tuple[int, int], float],
+    patient_folder: Path,
+    save_path: Path | None = None,
+    show: bool = False,
+) -> None:
+    if not heatmap:
+        print("Empty heatmap — no valid patches found.")
         return
 
     grid = build_grid(heatmap)
-
-    # 🔥 Smooth
-    grid = np.power(grid, 0.3)
+    grid = np.power(np.clip(grid, 0.0, 1.0), 0.3)
     grid = gaussian_filter(grid, sigma=5)
 
-    # 🔥 Resize for visualization
     heatmap_resized = cv2.resize(grid, (512, 512), interpolation=cv2.INTER_CUBIC)
-    heatmap_resized = heatmap_resized / (heatmap_resized.max() + 1e-8)
+    heatmap_resized = heatmap_resized / (float(heatmap_resized.max()) + 1e-8)
+    heatmap_color = cv2.applyColorMap(np.uint8(255 * heatmap_resized), cv2.COLORMAP_JET)
 
-    # 🔥 Convert to color map
-    heatmap_color = cv2.applyColorMap(
-        np.uint8(255 * heatmap_resized),
-        cv2.COLORMAP_JET
-    )
-
-    # ---------------- LOAD SAMPLE IMAGE ----------------
     sample_img_path = None
-
-    for label in ["0", "1"]:
-        folder = os.path.join(patient_folder, label)
-        if os.path.exists(folder):
-            files = os.listdir(folder)
-            if len(files) > 0:
-                sample_img_path = os.path.join(folder, files[0])
+    for label in ("0", "1"):
+        folder = patient_folder / label
+        if folder.exists():
+            files = [p for p in folder.iterdir() if p.is_file()]
+            if files:
+                sample_img_path = files[0]
                 break
 
     if sample_img_path is None:
-        print("❌ No image found")
+        print("No sample image found.")
         return
 
-    base_img = cv2.imread(sample_img_path)
+    base_img = cv2.imread(str(sample_img_path))
     base_img = cv2.resize(base_img, (512, 512))
-
-    # 🔥 Overlay
     overlay = cv2.addWeighted(base_img, 0.6, heatmap_color, 0.4, 0)
 
-    # ---------------- SHOW ----------------
     plt.figure(figsize=(10, 5))
-
     plt.subplot(1, 2, 1)
-    plt.title("Heatmap")
+    plt.title("Patient Probability Heatmap")
     plt.imshow(cv2.cvtColor(heatmap_color, cv2.COLOR_BGR2RGB))
     plt.axis("off")
 
@@ -138,13 +120,30 @@ def visualize_overlay(heatmap, patient_folder):
     plt.title("Overlay")
     plt.imshow(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB))
     plt.axis("off")
+    plt.tight_layout()
 
-    plt.show()
+    if save_path is not None:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.savefig(save_path, dpi=150)
+        print(f"Saved slide heatmap to {save_path}")
+
+    if show:
+        plt.show()
+    plt.close()
 
 
-# ---------------- MAIN ----------------
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate a slide-level probability heatmap.")
+    parser.add_argument("patient_dir", type=Path, help="Path to patient directory containing 0/ and 1/ patch folders.")
+    parser.add_argument("--model-path", type=Path, default=MODEL_PATH)
+    parser.add_argument("--output", type=Path, default=None, help="Output PNG path (defaults to outputs/heatmaps/).")
+    parser.add_argument("--show", action="store_true", help="Display matplotlib window interactively.")
+    args = parser.parse_args()
+
+    heatmap = generate_heatmap(args.patient_dir, model_path=args.model_path)
+    output_path = args.output or (HEATMAPS_DIR / f"{args.patient_dir.name}_heatmap.png")
+    visualize_overlay(heatmap, args.patient_dir, save_path=output_path, show=args.show)
+
+
 if __name__ == "__main__":
-    patient_path = r"D:\April\idc-ai-system\ml\data\8867"
-
-    heatmap = generate_heatmap(patient_path)
-    visualize_overlay(heatmap, patient_path)
+    main()
